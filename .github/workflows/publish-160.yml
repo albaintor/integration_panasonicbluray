@@ -1,0 +1,37 @@
+name: Publish stable v1.6.0
+on:
+  push:
+    branches: [release/publish-1.6.0]
+    paths: ['.github/workflows/publish-160.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET: 085775bb1e34fe8cc99ee82d4fa33608d99ce014
+      RUN_ID: '52305138576'
+    steps:
+      - name: Verify build and publish stable release
+        run: |
+          set -euo pipefail
+          test "$(gh run view "$RUN_ID" --json headSha -q .headSha)" = "$TARGET"
+          gh run watch "$RUN_ID" --exit-status --interval 10
+          test "$(gh run view "$RUN_ID" --json conclusion -q .conclusion)" = success
+          name=uc-intg-panasonicbluray-v1.6.0-aarch64
+          gh run download "$RUN_ID" --name "$name"
+          tar xOf "$name.tar.gz" ./driver.json | jq -e '.version == "1.6.0"'
+          tar xzf "$name.tar.gz" ./bin/driver
+          file ./bin/driver | grep -i aarch64
+          sha256sum "$name.tar.gz" > uc-src.hash
+          gh release create v1.6.0 --target "$TARGET" --title v1.6.0 --latest \
+            --notes "Fix power state updates for the Toggle switch, including setups with only the remote entity configured. Idle players now report ON, while paused playback still reports PAUSED." \
+            "$name.tar.gz" uc-src.hash
+          gh release view v1.6.0 --json assets,isDraft,isPrerelease,url
+          gh release download v1.6.0 --dir verify
+          cd verify
+          sha256sum -c ../uc-src.hash
