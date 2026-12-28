@@ -227,8 +227,7 @@ class Devices:
             with open(self._cfg_file_path, "w+", encoding="utf-8") as f:
                 json.dump(self._config, f, ensure_ascii=False, cls=_EnhancedJSONEncoder)
             return True
-        # pylint: disable=W0718
-        except Exception as ex:
+        except Exception as ex:  # pylint: disable=broad-exception-caught
             _LOG.error(
                 "Cannot import the updated configuration %s, keeping existing configuration : %s",
                 updated_config,
