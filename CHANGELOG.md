@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Changes in the next release_
 
+## v1.6.0 - 2026-12-28
+### Fixed
+- Keep the Toggle switch in sync with player power, including when only the remote entity is configured.
+- Report an idle player as ON and reserve PAUSED for paused playback.
+
 ---
 
 ## v1.3.3 - 2026-09-13
