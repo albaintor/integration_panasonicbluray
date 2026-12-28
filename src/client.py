@@ -21,7 +21,7 @@ from pyee.asyncio import AsyncIOEventEmitter
 from ucapi.media_player import Attributes
 
 from config import DeviceInstance
-from const import KEYS, MEDIA_PLAYER_STATE_MAPPING, USER_AGENT, PlayerVariant, States
+from const import KEYS, USER_AGENT, PlayerVariant, States
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -264,9 +264,8 @@ class PanasonicBlurayDevice:
 
             if current_state != self.state:
                 self._state = current_state
-                update_data[Attributes.STATE] = MEDIA_PLAYER_STATE_MAPPING.get(
-                    self.state, ucapi.media_player.States.UNKNOWN
-                )
+                # Each UC entity maps the native state independently.
+                update_data[Attributes.STATE] = current_state
 
             # New media
             if media_position != self.media_position and media_position == 0:
@@ -426,7 +425,7 @@ class PanasonicBlurayDevice:
         self.events.emit(
             Events.UPDATE,
             self.id,
-            {Attributes.STATE: MEDIA_PLAYER_STATE_MAPPING.get(state, ucapi.media_player.States.UNKNOWN)},
+            {Attributes.STATE: state},
         )
 
     async def get_status(self):

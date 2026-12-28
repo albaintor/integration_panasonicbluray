@@ -277,18 +277,20 @@ async def on_avr_update(device_id: str, update: dict[str, Any] | None) -> None:
     else:
         _LOG.info("[%s] Panasonic update: %s", device_id, update)
 
-    attributes = None
-
     # TODO awkward logic: this needs better support from the integration library
     for entity_id in _entities_from_device(device_id):
         configured_entity = api.configured_entities.get(entity_id)
         if configured_entity is None:
-            return
+            continue
 
         if isinstance(configured_entity, media_player.PanasonicMediaPlayer):
             attributes = filter_attributes(update, ucapi.media_player.Attributes)
+            if MediaAttr.STATE in attributes:
+                attributes[MediaAttr.STATE] = media_player.state_from_device(attributes[MediaAttr.STATE])
         elif isinstance(configured_entity, remote.PanasonicRemote):
             attributes = configured_entity.filter_changed_attributes(update)
+        else:
+            continue
 
         if attributes:
             api.configured_entities.update_attributes(entity_id, attributes)

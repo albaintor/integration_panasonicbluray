@@ -32,7 +32,7 @@ MEDIA_PLAYER_STATE_MAPPING: dict[States, ucapi.media_player.States] = {
     States.ON: ucapi.media_player.States.ON,
     States.OFF: ucapi.media_player.States.OFF,
     States.PAUSED: ucapi.media_player.States.PAUSED,
-    States.STOPPED: ucapi.media_player.States.PAUSED,
+    States.STOPPED: ucapi.media_player.States.ON,
     States.PLAYING: ucapi.media_player.States.PLAYING,
     States.UNAVAILABLE: ucapi.media_player.States.UNAVAILABLE,
     States.UNKNOWN: ucapi.media_player.States.UNKNOWN,
