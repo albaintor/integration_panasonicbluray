@@ -44,6 +44,7 @@ DEFAULT_MEDIA_DURATION = 18000
 COMMAND_QUEUE_SIZE = 100
 COMMAND_REFRESH_DELAY = 0.75
 POWER_TRANSITION_SECONDS = 15
+POWER_POLL_INTERVAL = 1.0
 
 
 def has_error(response: Any) -> bool:
@@ -123,6 +124,7 @@ class PanasonicBlurayDevice:
         self._state = States.UNKNOWN
         self._power_target: States | None = None
         self._power_deadline = 0.0
+        self._power_matches = 0
         self._event_loop = asyncio.get_event_loop() or asyncio.get_running_loop()
         self.events = AsyncIOEventEmitter(self._event_loop)
         self._session: ClientSession | None = None
@@ -169,12 +171,13 @@ class PanasonicBlurayDevice:
     async def disconnect(self):
         """Disconnect."""
         tasks = []
-        for task in (self._refresh_task, self._command_worker_task):
+        for task in (self._update_task, self._refresh_task, self._command_worker_task):
             if task and not task.done():
                 task.cancel()
                 tasks.append(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._update_task = None
         self._refresh_task = None
         self._command_worker_task = None
 
@@ -361,9 +364,11 @@ class PanasonicBlurayDevice:
         if key == "POWER" and self.state in (States.UNKNOWN, States.UNAVAILABLE):
             return result
         target = States.OFF if key == "POWEROFF" or (key == "POWER" and self.is_on) else States.ON
-        if target == States.ON and self.is_on:
+        if target == States.ON and self.is_on and self._power_target is None:
             return result
+        self._power_matches = 0
         self._power_target = target
+        _LOGGER.debug("[%s] %s: expecting %s", self.id, key, target.name)
         self._power_deadline = self._event_loop.time() + POWER_TRANSITION_SECONDS
         self._set_optimistic_state(target)
         return result
@@ -374,9 +379,12 @@ class PanasonicBlurayDevice:
             return False
         powered = observed in (States.ON, States.STOPPED, States.PLAYING, States.PAUSED)
         confirmed = powered if self._power_target == States.ON else observed == States.OFF
-        if not confirmed and self._event_loop.time() < self._power_deadline:
+        # After OFF -> ON the first ON can still belong to the previous cycle.
+        # Publish matching playback immediately, but keep guarding against a late standby.
+        self._power_matches = self._power_matches + 1 if confirmed else 0
+        if self._power_matches < 2 and self._event_loop.time() < self._power_deadline:
             _LOGGER.debug("[%s] Waiting for %s, observed %s", self.id, self._power_target.name, observed.name)
-            return True
+            return not confirmed
         if not confirmed:
             _LOGGER.warning("[%s] Power %s unconfirmed, observed %s", self.id, self._power_target.name, observed.name)
         self._power_target = None
@@ -451,6 +459,10 @@ class PanasonicBlurayDevice:
             update_position = self._pending_update_position
             self._pending_update_position = False
             await self.update(update_position=update_position)
+            # A newer command cancels this refresh and starts its own confirmation cycle.
+            while self._power_target is not None:
+                await asyncio.sleep(POWER_POLL_INTERVAL)
+                await self.update()
         except asyncio.CancelledError:
             return
         finally:

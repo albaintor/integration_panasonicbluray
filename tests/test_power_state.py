@@ -1,5 +1,6 @@
 """Power state propagation from Panasonic polling to UC entities."""
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -124,3 +125,49 @@ class PowerStateTest(unittest.IsolatedAsyncioTestCase):
         for expected in [States.STOPPED, States.PLAYING, States.OFF]:
             await self.device.update()
             self.assertEqual(self.device.state, expected)
+
+    async def test_old_on_then_delayed_standby_after_double_toggle(self):
+        await self.prepare_power()
+        await self.command("on", MediaState.ON)
+        await self.poll("stopped")
+        await self.command("toggle", MediaState.OFF)
+        await self.command("toggle", MediaState.ON)
+        # A reading from before shutdown can look like a successful restart.
+        await self.poll("stopped")
+        self.device.get_play_status.return_value = ["standby", 0, 0]
+        await self.device.update()
+        self.assertTrue(self.device.is_on)
+        await self.poll("playing")
+        await self.device.update()
+        self.assertIsNone(self.device._power_target)
+        await self.poll("standby")
+        self.assertEqual(self.media.attributes["state"], MediaState.OFF)
+
+    async def test_activity_resubscription_keeps_power_events(self):
+        await self.prepare_power()
+        self.device.events.on(Events.UPDATE, driver.on_avr_update)
+        ids = [self.media.id, self.remote.id]
+        await driver.on_unsubscribe_entities(ids)
+        await driver.on_subscribe_entities(ids)
+        for command, expected in [("on", MediaState.ON), ("toggle", MediaState.OFF), ("toggle", MediaState.ON)]:
+            await self.media.command(command, None, websocket=None)
+            await self.device.events.wait_for_complete()
+            self.assertEqual(self.media.attributes["state"], expected)
+
+    async def test_confirmation_loop_stops_and_never_resends_power(self):
+        await self.prepare_power()
+        self.device.get_play_status.side_effect = [
+            ["stopped", 0, 0],
+            ["standby", 0, 0],
+            ["stopped", 0, 0],
+            ["stopped", 0, 0],
+        ]
+        with patch("client.COMMAND_REFRESH_DELAY", 0.01), patch("client.POWER_POLL_INTERVAL", 0.01):
+            await self.command("on", MediaState.ON)
+            await self.command("toggle", MediaState.OFF)
+            await self.command("toggle", MediaState.ON)
+            await asyncio.wait_for(self.device._refresh_task, 1)
+        self.assertIsNone(self.device._power_target)
+        self.assertTrue(self.device.is_on)
+        self.assertEqual(self.device.send_cmd.await_count, 3)
+        self.assertTrue(all(update.get("state") != States.OFF for update in self.updates))

@@ -107,6 +107,7 @@ async def on_subscribe_entities(entity_ids: list[str]) -> None:
         device_id = device_from_entity_id(entity_id)
         if device_id in _configured_devices:
             device = _configured_devices[device_id]
+            await device.start_polling()
             if isinstance(entity, media_player.PanasonicMediaPlayer):
                 api.configured_entities.update_attributes(
                     entity_id,
@@ -131,7 +132,7 @@ async def on_subscribe_entities(entity_ids: list[str]) -> None:
 
 @api.listens_to(ucapi.Events.UNSUBSCRIBE_ENTITIES)
 async def on_unsubscribe_entities(entity_ids: list[str]) -> None:
-    """On unsubscribe, we disconnect the objects and remove listeners for events."""
+    """Disconnect unused players but keep listeners for the next activity."""
     _LOG.debug("Unsubscribe entities event: %s", entity_ids)
     devices_to_remove = set()
     for entity_id in entity_ids:
@@ -154,7 +155,6 @@ async def on_unsubscribe_entities(entity_ids: list[str]) -> None:
     for device_id in devices_to_remove:
         if device_id in _configured_devices:
             await _configured_devices[device_id].disconnect()
-            _configured_devices[device_id].events.remove_all_listeners()
 
 
 def filter_attributes(attributes, attribute_type: Type[Enum]) -> dict[str, Any]:
@@ -387,7 +387,7 @@ def on_device_removed(device: config.DeviceInstance | None) -> None:
 
 async def _async_remove(device: PanasonicBlurayDevice) -> None:
     """Disconnect from receiver and remove all listeners."""
-    # await device.disconnect()
+    await device.disconnect()
     device.events.remove_all_listeners()
 
 
