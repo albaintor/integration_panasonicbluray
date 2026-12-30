@@ -37,10 +37,15 @@ class PowerStateTest(unittest.IsolatedAsyncioTestCase):
         await driver.on_avr_update("player", self.updates.pop())
 
     async def test_remote_only(self):
-        for status, expected in [("standby", RemoteState.OFF), ("stopped", RemoteState.ON),
-                                 ("playing", RemoteState.ON), ("paused", RemoteState.ON),
-                                 ("off", RemoteState.OFF), ("error", RemoteState.UNAVAILABLE),
-                                 ("unknown", RemoteState.UNKNOWN)]:
+        for status, expected in [
+            ("standby", RemoteState.OFF),
+            ("stopped", RemoteState.ON),
+            ("playing", RemoteState.ON),
+            ("paused", RemoteState.ON),
+            ("off", RemoteState.OFF),
+            ("error", RemoteState.UNAVAILABLE),
+            ("unknown", RemoteState.UNKNOWN),
+        ]:
             await self.poll(status)
             self.assertEqual(self.remote.attributes["state"], expected, status)
 
@@ -61,3 +66,61 @@ class PowerStateTest(unittest.IsolatedAsyncioTestCase):
         await self.poll("standby")
         self.assertEqual(self.remote.attributes["state"], RemoteState.OFF)
         self.assertEqual(self.media.attributes["state"], MediaState.OFF)
+
+    async def prepare_power(self):
+        self.entities.add(self.media)
+        await self.poll("standby")
+        self.device._session.close = AsyncMock()
+        self.device.start_polling = AsyncMock()
+        self.device.send_cmd = AsyncMock(return_value=["ok", []])
+        self.addAsyncCleanup(self.device.disconnect)
+
+    async def command(self, name, expected):
+        self.assertEqual(await self.media.command(name, None, websocket=None), ucapi.StatusCodes.OK)
+        await driver.on_avr_update("player", self.updates.pop())
+        self.assertEqual(self.media.attributes["state"], expected)
+
+    async def test_on_and_two_toggles_with_stale_polls(self):
+        await self.prepare_power()
+        await self.command("on", MediaState.ON)
+        self.device.get_play_status.return_value = ["standby", 0, 0]
+        await self.device.update()
+        self.assertEqual(self.device.state, States.ON)
+        await self.poll("stopped")
+        await self.command("toggle", MediaState.OFF)
+        await self.device.update()
+        self.assertEqual(self.device.state, States.OFF)
+        await self.command("toggle", MediaState.ON)
+        await self.poll("playing")
+        self.assertEqual(self.media.attributes["state"], MediaState.PLAYING)
+
+    async def test_unconfirmed_start_expires(self):
+        await self.prepare_power()
+        await self.command("on", MediaState.ON)
+        self.device._power_deadline = 0
+        with self.assertLogs("client", level="WARNING"):
+            await self.poll("standby")
+        self.assertEqual(self.media.attributes["state"], MediaState.OFF)
+
+    async def test_unreachable_player_does_not_acknowledge_power(self):
+        await self.prepare_power()
+        self.device.send_cmd.return_value = ["off", None]
+        with self.assertLogs("client", level="WARNING"):
+            self.assertEqual(await self.device.turn_on(), ucapi.StatusCodes.BAD_REQUEST)
+        self.assertEqual(self.device.state, States.OFF)
+
+    async def test_status_queries_can_fail_independently(self):
+        await self.prepare_power()
+        del self.device.get_play_status
+        await self.command("on", MediaState.ON)
+        self.device.send_cmd.side_effect = [
+            ["off", None],
+            ["ok", ["2", "0", "0", "0", "0"]],
+            ["ok", ["1", "42"]],
+            ["off", None],
+            ["ok", ["0", "0"]],
+            ["ok", ["0", "0", "0", "0", "0"]],
+        ]
+        for expected in [States.STOPPED, States.PLAYING, States.OFF]:
+            await self.device.update()
+            self.assertEqual(self.device.state, expected)

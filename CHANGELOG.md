@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Changes in the next release_
 
+## v1.6.1 - 2026-12-30
+### Fixed
+- Update power after a player acknowledgement and allow up to 15 seconds for stale startup or shutdown reports.
+- Check power independently when playback polling fails on a recognized player. Log both status replies at debug level.
+
 ## v1.6.0 - 2026-12-28
 ### Fixed
 - Keep the Toggle switch in sync with player power, including when only the remote entity is configured.

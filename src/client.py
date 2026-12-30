@@ -43,6 +43,7 @@ CONNECTION_RETRIES = 10
 DEFAULT_MEDIA_DURATION = 18000
 COMMAND_QUEUE_SIZE = 100
 COMMAND_REFRESH_DELAY = 0.75
+POWER_TRANSITION_SECONDS = 15
 
 
 def has_error(response: Any) -> bool:
@@ -120,6 +121,8 @@ class PanasonicBlurayDevice:
         self._timeout = timeout
         self.refresh_frequency = timedelta(seconds=refresh_frequency)
         self._state = States.UNKNOWN
+        self._power_target: States | None = None
+        self._power_deadline = 0.0
         self._event_loop = asyncio.get_event_loop() or asyncio.get_running_loop()
         self.events = AsyncIOEventEmitter(self._event_loop)
         self._session: ClientSession | None = None
@@ -249,6 +252,10 @@ class PanasonicBlurayDevice:
             else:
                 current_state = States.UNKNOWN
 
+            _LOGGER.debug("[%s] Panasonic poll: %s", self.id, status)
+            if self._awaiting_power_change(current_state):
+                return
+
             # Update our current media position + length
             if status[1] >= 0:
                 media_position = status[1]
@@ -303,7 +310,8 @@ class PanasonicBlurayDevice:
                         return ["error", None]
 
                 result = (await response.read()).split(b"\r\n")
-        except (ClientError, asyncio.TimeoutError):
+        except (ClientError, asyncio.TimeoutError) as exc:
+            _LOGGER.debug("[%s] %s failed: %r", self.id, data.split(b".")[0], exc)
             # If we can't reach the device, assume it's off.
             return ["off", None]
 
@@ -344,6 +352,36 @@ class PanasonicBlurayDevice:
                 self._variant = PlayerVariant.BD
         return resp
 
+    def _power_result(self, key, result):
+        """Publish acknowledged power commands before the next status poll."""
+        _LOGGER.debug("[%s] %s acknowledgement: %s", self.id, key, result[0])
+        if result[0] != "ok":
+            return ["error", None]
+        self._reconnect_retry = 0
+        if key == "POWER" and self.state in (States.UNKNOWN, States.UNAVAILABLE):
+            return result
+        target = States.OFF if key == "POWEROFF" or (key == "POWER" and self.is_on) else States.ON
+        if target == States.ON and self.is_on:
+            return result
+        self._power_target = target
+        self._power_deadline = self._event_loop.time() + POWER_TRANSITION_SECONDS
+        self._set_optimistic_state(target)
+        return result
+
+    def _awaiting_power_change(self, observed: States) -> bool:
+        """Ignore stale status during startup/shutdown, bounded by a monotonic deadline."""
+        if self._power_target is None:
+            return False
+        powered = observed in (States.ON, States.STOPPED, States.PLAYING, States.PAUSED)
+        confirmed = powered if self._power_target == States.ON else observed == States.OFF
+        if not confirmed and self._event_loop.time() < self._power_deadline:
+            _LOGGER.debug("[%s] Waiting for %s, observed %s", self.id, self._power_target.name, observed.name)
+            return True
+        if not confirmed:
+            _LOGGER.warning("[%s] Power %s unconfirmed, observed %s", self.id, self._power_target.name, observed.name)
+        self._power_target = None
+        return False
+
     def _ensure_command_worker(self):
         """Start the FIFO command worker if needed."""
         if self._command_worker_task is None or self._command_worker_task.done():
@@ -356,6 +394,8 @@ class PanasonicBlurayDevice:
             self._command_active = True
             try:
                 result = await self._send_key_now(key)
+                if key in ("POWER", "POWERON", "POWEROFF"):
+                    result = self._power_result(key, result)
                 if result[0] != "ok":
                     log_function = _LOGGER.debug if result[0] == "off" else _LOGGER.warning
                     log_function("Panasonic command %s returned %s", key, result[0])
@@ -469,17 +509,19 @@ class PanasonicBlurayDevice:
         data = b"cCMD_PST.x=100&cCMD_PST.y=100"
 
         resp = await self.send_cmd(url, data)
-        if resp[0] == "off":
-            return ["off", 0, 0]
-        if resp[0] == "error":
-            return ["error", 0, 0]
-
-        # Needed for title length + standby/idle status
+        # PST can time out while the independent power query still works.
+        # Never infer power from the synthetic status used for unsupported UB commands.
+        if resp[0] != "ok" and self._variant != PlayerVariant.BD:
+            return [resp[0], 0, 0]
         status = await self.get_status()
-        if status[0] == "off":
-            return ["off", 0, 0]
-        if status[0] == "error":
-            return ["error", 0, 0]
+        _LOGGER.debug("[%s] PST=%s GET_STATUS=%s", self.id, resp, status)
+        play_status = resp[1] or []
+        if len(play_status) < 2:
+            if self._variant != PlayerVariant.UB and status and status[0] == "2":
+                return ["stopped", 0, 0]
+            return ["off" if resp[0] == "off" else "error", 0, 0]
+        if len(status) < 5 and play_status[0] not in ("1", "2"):
+            return ["off" if status == ["off"] else "error", 0, 0]
 
         # State response is of the form
         #  ['0', '0', '0', '00000000']
@@ -487,7 +529,6 @@ class PanasonicBlurayDevice:
         #   1: Playing time (-2 for no disc?)
         # 2/3: Unknown
 
-        play_status = resp[1]
         if play_status[0] == "0":
             # Stopped is reported when in standby mode as well, so we have
             # to use the additional status query to work out which state we are
@@ -503,7 +544,11 @@ class PanasonicBlurayDevice:
         else:
             state = "unknown"
 
-        return [state, int(play_status[1]), int(status[4])]
+        try:
+            return [state, int(play_status[1]), int(status[4]) if len(status) >= 5 else 0]
+        except ValueError:
+            _LOGGER.warning("[%s] Invalid Panasonic position or duration", self.id)
+            return [state, 0, 0]
 
     @property
     def id(self):
