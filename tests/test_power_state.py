@@ -171,3 +171,73 @@ class PowerStateTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.device.is_on)
         self.assertEqual(self.device.send_cmd.await_count, 3)
         self.assertTrue(all(update.get("state") != States.OFF for update in self.updates))
+
+    async def replay_zero_status(self, review):
+        """Replay the exact PST and GET_STATUS fields from the Remote 3 log."""
+
+        def response(_url, data, **_kwargs):
+            if data.startswith(b"cCMD_PST."):
+                return ["ok", ["0", "0", "0", "00000000", "", "0"]]
+            if data.startswith(b"cCMD_GET_STATUS."):
+                return ["ok", ["0"] * 9 + ["00000000"]]
+            if data.startswith(b"cCMD_REVIEW."):
+                return review
+            return ["ok", []]
+
+        await self.prepare_power()
+        del self.device.get_play_status
+        self.device.send_cmd.side_effect = response
+
+    async def test_zero_status_after_activity_and_spaced_toggles(self):
+        await self.replay_zero_status(["error", None])
+        for cmd, expected in [("on", MediaState.ON), ("toggle", MediaState.OFF), ("toggle", MediaState.ON)]:
+            await self.command(cmd, expected)
+            self.device._power_deadline = 0
+            for _ in range(4):
+                await self.device.update()
+                self.assertEqual(self.device.is_on, expected == MediaState.ON)
+        self.device.send_cmd.side_effect = None
+        self.device.send_cmd.return_value = ["off", None]
+        await self.device.update()
+        self.assertEqual(self.device.state, States.OFF)
+
+    async def test_review_distinguishes_idle_and_external_standby(self):
+        review = ["ok", ["0", "0", "0", "00"]]
+        await self.replay_zero_status(review)
+        await self.command("on", MediaState.ON)
+        for code, expected in [
+            ("00", States.STOPPED),
+            ("01", States.STOPPED),
+            ("07", States.OFF),
+            ("08", States.PLAYING),
+            ("09", States.PAUSED),
+        ]:
+            review[1][3] = code
+            await self.device.update()
+            self.assertEqual(self.device.state, expected)
+
+    async def test_review_can_override_acknowledged_on(self):
+        await self.replay_zero_status(["ok", ["0", "0", "0", "07"]])
+        await self.command("on", MediaState.ON)
+        self.device._power_deadline = 0
+        with self.assertLogs("client", level="WARNING"):
+            await self.device.update()
+        self.assertEqual(self.device.state, States.OFF)
+
+    async def test_review_wire_format(self):
+        await self.prepare_power()
+        del self.device.send_cmd
+        del self.device.get_play_status
+        replies = iter(
+            [
+                b'00,"",1\r\n0,0,0,00000000,,0\r\n',
+                b'00,"",1\r\n0,0,0,0,0,0,0,0,0,00000000\r\n',
+                b'00,"",1\r\n0,0,0,07,0\r\n',
+            ]
+        )
+        response = AsyncMock()
+        response.read.side_effect = replies
+        self.device._session.post.return_value = AsyncMock()
+        self.device._session.post.return_value.__aenter__.return_value = response
+        self.assertEqual(await self.device.get_play_status(), ["standby", 0, 0])
+        self.assertEqual(self.device._session.post.call_args.kwargs["data"], b"cCMD_REVIEW.x=100&cCMD_REVIEW.y=100")

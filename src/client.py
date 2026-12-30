@@ -46,6 +46,30 @@ COMMAND_REFRESH_DELAY = 0.75
 POWER_TRANSITION_SECONDS = 15
 POWER_POLL_INTERVAL = 1.0
 
+# Some players report this same pair both in standby and at the home screen.
+IDLE_PST = ["0", "0", "0", "00000000", "", "0"]
+IDLE_STATUS = ["0"] * 9 + ["00000000"]
+POLL_STATES = {
+    "assumed_on": States.ON,
+    "error": States.UNAVAILABLE,
+    "off": States.OFF,
+    "standby": States.OFF,
+    "paused": States.PAUSED,
+    "stopped": States.STOPPED,
+    "playing": States.PLAYING,
+}
+REVIEW_STATES = {
+    "00": "stopped",
+    "01": "stopped",  # Tray open
+    "02": "playing",
+    "05": "playing",
+    "06": "playing",
+    "07": "standby",
+    "08": "playing",
+    "09": "paused",
+    "86": "playing",
+}
+
 
 def has_error(response: Any) -> bool:
     """Returns true if response has an error."""
@@ -124,6 +148,7 @@ class PanasonicBlurayDevice:
         self._state = States.UNKNOWN
         self._power_target: States | None = None
         self._power_deadline = 0.0
+        self._acknowledged_on = False
         self._power_matches = 0
         self._event_loop = asyncio.get_event_loop() or asyncio.get_running_loop()
         self.events = AsyncIOEventEmitter(self._event_loop)
@@ -239,25 +264,17 @@ class PanasonicBlurayDevice:
                 update_data = {}
                 status = await self.get_play_status()
 
-            if status[0] == "error":
-                current_state = States.UNAVAILABLE
-            elif status[0] in ["off", "standby"]:
-                # We map both of these to off. If it's really off we can't
-                # turn it on, but from standby we can go to idle by pressing
-                # POWER.
-                current_state = States.OFF
-            elif status[0] == "paused":
-                current_state = States.PAUSED
-            elif status[0] == "stopped":
-                current_state = States.STOPPED
-            elif status[0] == "playing":
-                current_state = States.PLAYING
-            else:
-                current_state = States.UNKNOWN
+            current_state = POLL_STATES.get(status[0], States.UNKNOWN)
+            if status[0] == "assumed_on":
+                # Stop fast polling without counting an estimate as a confirmation.
+                self._power_target = None
 
             _LOGGER.debug("[%s] Panasonic poll: %s", self.id, status)
             if self._awaiting_power_change(current_state):
                 return
+
+            if current_state == States.OFF:
+                self._acknowledged_on = False
 
             # Update our current media position + length
             if status[1] >= 0:
@@ -364,6 +381,7 @@ class PanasonicBlurayDevice:
         if key == "POWER" and self.state in (States.UNKNOWN, States.UNAVAILABLE):
             return result
         target = States.OFF if key == "POWEROFF" or (key == "POWER" and self.is_on) else States.ON
+        self._acknowledged_on = target == States.ON
         if target == States.ON and self.is_on and self._power_target is None:
             return result
         self._power_matches = 0
@@ -515,6 +533,23 @@ class PanasonicBlurayDevice:
 
         return resp[1]
 
+    async def _resolve_idle_power(self, url: str) -> str:
+        """Resolve identical idle and standby reports using Panasonic REVIEW."""
+        result, fields = await self.send_cmd(url, b"cCMD_REVIEW.x=100&cCMD_REVIEW.y=100")
+        # Field 5 in the comma-split full response; send_cmd strips the
+        # first line (two commas), leaving field 3 in the payload.
+        code = fields[3].strip() if result == "ok" and fields and len(fields) >= 4 else None
+        state = REVIEW_STATES.get(code)
+        _LOGGER.debug("[%s] REVIEW result=%s code=%s state=%s", self.id, result, code, state)
+        if state is not None:
+            return state
+        # Only the exact ambiguous pair reaches here. A power command is
+        # evidence of intent, not proof that the hardware changed state.
+        if self._acknowledged_on:
+            _LOGGER.debug("[%s] Ambiguous idle status, assuming ON from acknowledged command", self.id)
+            return "assumed_on"
+        return "standby"
+
     async def get_play_status(self):
         """Retrieve the status of the device."""
         url = f"http://{self._hostname}/WAN/dvdr/dvdr_ctrl.cgi"
@@ -528,10 +563,16 @@ class PanasonicBlurayDevice:
         status = await self.get_status()
         _LOGGER.debug("[%s] PST=%s GET_STATUS=%s", self.id, resp, status)
         play_status = resp[1] or []
+        if play_status == IDLE_PST and status == IDLE_STATUS:
+            return [await self._resolve_idle_power(url), 0, 0]
+        return self._parse_play_status(resp[0], play_status, status)
+
+    def _parse_play_status(self, result, play_status, status):
+        """Decode ordinary PST and GET_STATUS replies."""
         if len(play_status) < 2:
             if self._variant != PlayerVariant.UB and status and status[0] == "2":
                 return ["stopped", 0, 0]
-            return ["off" if resp[0] == "off" else "error", 0, 0]
+            return ["off" if result == "off" else "error", 0, 0]
         if len(status) < 5 and play_status[0] not in ("1", "2"):
             return ["off" if status == ["off"] else "error", 0, 0]
 

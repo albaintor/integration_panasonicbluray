@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Changes in the next release_
 
+## v1.6.3 - 2026-12-30
+### Fixed
+- Query REVIEW when PST and GET_STATUS return the same zero-filled data for idle and standby.
+- If REVIEW is unavailable for that response, estimate power from acknowledged power commands. External changes may be missed.
+
 ## v1.6.2 - 2026-12-30
 ### Fixed
 - Require two consecutive power readings during rapid toggles and retry at short intervals during the transition.
