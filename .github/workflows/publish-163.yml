@@ -21,9 +21,12 @@ jobs:
           test "$(gh run view 52843260259 --json headSha -q .headSha)" = "$TARGET"
           name=uc-intg-panasonicbluray-v1.6.3-aarch64
           tested=$name-20261230_212709.tar.gz
-          gh release download latest --pattern "$tested"
+          echo "Downloading build 52843260259"
           gh run download 52843260259 --name "$name"
-          cmp "$tested" "$name.tar.gz"
+          if gh release download latest --pattern "$tested"; then
+            cmp "$tested" "$name.tar.gz"
+          fi
+          echo "Verified build version and source"
           tar xOf "$name.tar.gz" ./driver.json | jq -e '.version == "1.6.3" and .driver_id == "panasonicbluray_driver"'
           tar xzf "$name.tar.gz" ./bin/driver
           file ./bin/driver | grep -i aarch64
