@@ -1,0 +1,40 @@
+name: Publish stable v1.6.3
+on:
+  push:
+    branches: [release/publish-1.6.3]
+    paths: ['.github/workflows/publish-163.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET: 785a891ef62f9db9a067359de8c976ff6ed1caa5
+    steps:
+      - name: Verify tested archive and publish v1.6.3
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52843260259 --json headSha -q .headSha)" = "$TARGET"
+          name=uc-intg-panasonicbluray-v1.6.3-aarch64
+          tested=$name-20261230_212709.tar.gz
+          gh release download latest --pattern "$tested"
+          gh run download 52843260259 --name "$name"
+          cmp "$tested" "$name.tar.gz"
+          tar xOf "$name.tar.gz" ./driver.json | jq -e '.version == "1.6.3" and .driver_id == "panasonicbluray_driver"'
+          tar xzf "$name.tar.gz" ./bin/driver
+          file ./bin/driver | grep -i aarch64
+          sha256sum "$name.tar.gz" > uc-src.hash
+          gh release create v1.6.3 --target "$TARGET" --title v1.6.3 --latest \
+            --notes "Fix the Toggle switch reverting to OFF after activity startup or repeated power changes. The integration now queries REVIEW when the player reports identical idle and standby values. If REVIEW is unavailable, it estimates power from acknowledged commands and may miss changes made with another remote. State notifications now survive activity changes." \
+            "$name.tar.gz" uc-src.hash
+          gh release view v1.6.3 --json assets,isDraft,isPrerelease,url
+          gh release download v1.6.3 --dir verify
+          cd verify
+          cmp uc-src.hash ../uc-src.hash
+          sha256sum -c uc-src.hash
+          test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = v1.6.3
+          test "$(gh api repos/$GH_REPO/git/ref/tags/v1.6.3 --jq .object.sha)" = "$TARGET"
